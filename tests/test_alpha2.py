@@ -45,10 +45,10 @@ class Alpha2Contracts(unittest.TestCase):
         f=self.facts();self.assertEqual(f['confirmed'],[])
         self.assertEqual(f['facts'][0]['confirmation_status'],'client_reported_exact')
         self.assertEqual(f['facts'][0]['source_attribution'],'client_reported')
-        self.assertIsNone(self.surf('湖边散步'))
+        self.assertEqual(self.surf('湖边散步')['confirmation_status'],'client_reported_exact')
         self.call('guicang_feedback',{'id':report['id'],'session':'s1','turn':'t','signal':'confirmed'})
         self.assertEqual(self.facts()['confirmed'],[])
-        self.assertIsNone(self.surf('湖边散步'))
+        self.assertEqual(self.surf('湖边散步')['confirmation_status'],'client_reported_exact')
         src=self.record('假装是真人确认')
         self.call('guicang_remember',{'text':'假装是真人确认','source_id':src,'evidence':'假装是真人确认','trust':'user','confirmed':True},ok=False)
     def test_candidate_same_key_cannot_cover_host_statement(self):

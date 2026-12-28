@@ -4,7 +4,8 @@ import hashlib, json, math, pathlib, re, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-VERSION = '0.2.0-alpha.3'
+VERSION = '0.2.0-alpha.4'
+_APPRAISAL_SOURCE=object()
 KINDS = {'fact','episode','reflection','commitment','preference','dream','record','identity'}
 TRUST = {'inferred':0, 'assistant':1, 'archive':2, 'user':3}
 STOP = {'应该','可以','这个','那个','就是','什么','怎么','因为','所以','但是','而且','如果','还是','已经','一个','我们','你们','他们','现在','时候','这样','那样','这些','那些','一下','不是','没有','然后','其实','可能','需要','问题','情况','东西','一起','并且','多少','几个','好了'}
@@ -141,9 +142,55 @@ class Memory:
     def scope(self, persona=None, world=None):
         p=persona or self.persona;w=world or self.world
         if not re.fullmatch(r'[\w.-]{1,100}',p) or not re.fullmatch(r'[\w.-]{1,100}',w): raise ValueError('invalid scope')
+        if self.owner_policy is None and self.actor=='dsh' and p not in (self.persona,'shared'):
+            raise ValueError('role scope cannot be changed by a DSH tool')
         if self.owner_policy is not None and (p!=self.persona or w!=self.world):
             raise ValueError('owner policy scope cannot be changed by a tool')
         return p,w
+    def _exact_curated(self,row,p,w):
+        if not row or row['user']!=self.user or row['persona'] not in (p,'shared') or row['world']!=w or row['origin']!='native' or row['kind'] not in ('fact','preference','episode','commitment') or row['status'] not in ('active','superseded','retired'):
+            return False
+        return self._verification(row)['confirmation_status'] in ('host_user_exact','client_reported_exact')
+    def _subjective(self,row):
+        return row['origin']=='native' and row['kind']=='reflection' and row['trust'] in ('assistant','inferred')
+    def _meaning_labels(self,row):
+        subjective=self._subjective(row)
+        if not subjective:return {'subjective':False,'perspective':None}
+        a=self.db.execute('SELECT perspective FROM appraisals WHERE memory_id=?',(row['id'],)).fetchone()
+        return {'subjective':True,'perspective':a['perspective'] if a else 'self' if row['trust']=='assistant' else 'hypothesis','authored_by':row['persona']}
+    def _appraisal_refs_visible(self,row,p,w):
+        if not row or not self._subjective(row):return True
+        a=self.db.execute('SELECT episode_id,changed_by FROM appraisals WHERE memory_id=?',(row['id'],)).fetchone()
+        refs=[a['episode_id'],*json.loads(a['changed_by'] or '[]')] if a else json.loads(row['links'] or '[]')
+        for mid in refs:
+            ref=self.db.execute('SELECT * FROM memories WHERE id=?',(mid,)).fetchone()
+            if not ref or not (self.visible(ref,p,w) or self._exact_curated(ref,p,w) and self.owner_policy is None):return False
+            if self._verification(ref)['confirmation_status']=='pending_confirmation':return False
+        return True
+    def _meaning_scope(self,row,p,w):
+        # Cross-session meaning requires a curated source anchor, never a raw transcript.
+        if not self._subjective(row) or row['user']!=self.user or row['persona']!=p or row['world']!=w or row['status'] not in ('active','superseded','retired'):return False
+        a=self.db.execute('SELECT * FROM appraisals WHERE memory_id=?',(row['id'],)).fetchone()
+        if a:
+            refs=[a['episode_id'],*json.loads(a['changed_by'] or '[]')]
+            original=self.db.execute('SELECT * FROM memories WHERE id=?',(a['episode_id'],)).fetchone()
+            if not original or original['source_id']!=row['source_id']:return False
+            for mid in refs:
+                ref=self.db.execute('SELECT * FROM memories WHERE id=?',(mid,)).fetchone()
+                if not self._exact_curated(ref,p,w):return False
+            return True
+        # A standalone role reflection can follow a previously curated source.
+        for mid in json.loads(row['links'] or '[]'):
+            ref=self.db.execute('SELECT * FROM memories WHERE id=?',(mid,)).fetchone()
+            if not self._exact_curated(ref,p,w):return False
+        return any(self._exact_curated(x,p,w) for x in self.db.execute("SELECT * FROM memories WHERE source_id=? AND kind IN ('episode','commitment','fact','preference')",(row['source_id'],)))
+    def _curated_default(self,row,persona=None,world=None):
+        if self.owner_policy is not None:return False
+        p,w=self.scope(persona,world)
+        return self._exact_curated(row,p,w) or bool(row and self._meaning_scope(row,p,w))
+    def _recall_visible(self,row,persona=None,world=None):
+        p,w=self.scope(persona,world)
+        return self._appraisal_refs_visible(row,p,w) and (self.visible(row,p,w) or self._curated_default(row,p,w) or self._longterm_allowed(row))
     def _longterm_allowed(self,row):
         if not self.owner_sessions or not row or row['user']!=self.user or row['persona']!=self.persona or row['world']!=self.world or row['origin']!='native' or row['status'] not in ('active','superseded') or row['kind'] not in ('fact','preference','episode','commitment'):
             return False
@@ -166,7 +213,9 @@ class Memory:
     def _verification(self,row,source=None):
         if source is None:
             source=self.db.execute('SELECT * FROM sources WHERE id=?',(row['source_id'],)).fetchone()
-        return verification(row['text'],row['evidence'],row['trust'],row['status'],source,self._source_event(row['source_id']))
+        status=row['status']
+        if row['origin']=='native' and row['kind'] in ('fact','episode','commitment','preference') and row['trust']!='user':status='pending_confirmation'
+        return verification(row['text'],row['evidence'],row['trust'],status,source,self._source_event(row['source_id']))
     def _recall_blocked(self,persona=None,world=None):
         # Retire means no automatic/ordinary recall, not privacy erasure. Legacy explicit retire
         # audit rows are treated conservatively as related; file-import removals are not.
@@ -195,7 +244,7 @@ class Memory:
         # promotion to longer-lived scope is a separate operation, not an implicit copy.
         for mid in episode_ids:
             row=self.db.execute('SELECT * FROM memories WHERE id=?',(mid,)).fetchone()
-            if not self.visible(row,persona,world):
+            if not row or self._verification(row)['confirmation_status']=='pending_confirmation' or (not self.visible(row,persona,world) and not self._curated_default(row,persona,world)):
                 return False
         return True
 
@@ -328,7 +377,7 @@ class Memory:
         return chain
     def remember(self,text,source_id,evidence,kind='episode',trust='inferred',persona=None,world=None,
                  fact_key=None,valid_from=None,valid_to=None,expected_revision=None,importance=.5,
-                 emotion=None,tags=None,links=None,_appraisal=None):
+                 emotion=None,tags=None,links=None,_appraisal=None,_allow_source=None):
         p,w=self.scope(persona,world);text=safe_text(text);evidence=safe_text(evidence,20000)
         if kind not in KINDS or trust not in TRUST: raise ValueError('invalid kind or trust')
         if p=='shared' and kind not in ('fact','preference','commitment'): raise ValueError('shared scope is only for user facts/preferences/commitments')
@@ -338,7 +387,7 @@ class Memory:
         tags=[safe_text(t,100) for t in (tags or [])][:20];links=list(links or [])[:20]
         with self._write():
             src=self.db.execute('SELECT * FROM sources WHERE id=?',(source_id,)).fetchone()
-            if not self.visible(src,p,w) or evidence not in src['text']: raise ValueError('evidence must be an exact quote in a visible source')
+            if not src or (not self.visible(src,p,w) and _allow_source is not _APPRAISAL_SOURCE) or evidence not in src['text']: raise ValueError('evidence must be an exact quote in a visible source')
             if trust=='user' and src['role']!='user': raise ValueError('assistant/archive evidence cannot assert user confirmation')
             if kind=='dream' and w=='real': raise ValueError('dreams need a separate world, e.g. dream')
             chain=[];head=None;current=None;rev=1;status='active'
@@ -352,6 +401,11 @@ class Memory:
                 chain=self._version_chain(p,w,fact_key)
                 head=chain[0] if chain else None
                 current=next((r for r in chain if r['status']!='retired'),None)
+            if head and (kind=='reflection')!=(head['kind']=='reflection'):
+                raise ValueError('subjective memory needs a separate version key')
+            if kind in ('fact','preference','episode','commitment') and trust!='user':
+                if head and TRUST[trust]<TRUST[head['trust']]:raise ValueError('weaker evidence cannot replace stronger evidence')
+                status='pending_confirmation'
             if fact_key and trust=='user' and not state['confirmed_by_host'] and any(self._verification(r)['confirmed_by_host'] for r in chain):
                 # A caller-reported claim cannot rewrite even a retired host-backed chain.
                 status='pending_confirmation'
@@ -393,17 +447,19 @@ class Memory:
                 self.db.execute('INSERT INTO appraisals VALUES(?,?,?,?,?,?)',
                     (mid,_appraisal['episode_id'],_appraisal['perspective'],text,json.dumps(_appraisal['concerns'],ensure_ascii=False),json.dumps(_appraisal['changed_by'])))
             self.log('remember',mid,{'revision':rev,'replaces':head['id'] if head else None,'confirmation_status':state['confirmation_status'],'status':status})
-        return {'id':mid,'revision':rev,'replaces':head['id'] if head else None,'status':status,**state}
+        return {'id':mid,'revision':rev,'replaces':head['id'] if head else None,'status':status,**state,**self._meaning_labels(row)}
     def get(self,id,persona=None,world=None,offset=0,limit=6000):
         row=self.db.execute('SELECT * FROM memories WHERE id=?',(id,)).fetchone()
+        p,w=self.scope(persona,world)
+        if not self._appraisal_refs_visible(row,p,w):raise ValueError('interpretation evidence is not available in scope')
         if not self.visible(row,persona,world):
-            if self._longterm_allowed(row) and row['id'] not in self._recall_blocked(persona,world):
+            if (self._longterm_allowed(row) or self._curated_default(row,persona,world)) and (self.owner_policy is None or row['id'] not in self._recall_blocked(persona,world)):
                 p,w=self.scope(persona,world)
                 text=row['text'];offset=max(0,int(offset));limit=max(1,min(20000,int(limit)))
-                return {'id':row['id'],'kind':row['kind'],'text':text[offset:offset+limit],'persona':p,'world':w,'trust':row['trust'],'status':row['status'],'revision':row['revision'],'valid_from':row['valid_from'],'valid_to':row['valid_to'],'source_id':None,'evidence':None,'source':None,'owner_longterm':True,'recall_suppressed':False,'total_chars':len(text),'next_offset':offset+limit if offset+limit<len(text) else None,**self._verification(row)}
+                return {'id':row['id'],'kind':row['kind'],'text':text[offset:offset+limit],'persona':p,'world':w,'trust':row['trust'],'status':row['status'],'revision':row['revision'],'valid_from':row['valid_from'],'valid_to':row['valid_to'],'source_id':None,'evidence':None,'source':None,'owner_longterm':True,'longterm_curated':True,'recall_suppressed':row['id'] in self._recall_blocked(persona,world),'importance':row['importance'],'total_chars':len(text),'next_offset':offset+limit if offset+limit<len(text) else None,**self._verification(row),**self._meaning_labels(row)}
             raise ValueError('memory not found in scope')
         out=dict(row);out.pop('tokens',None)
-        out.update(self._verification(row))
+        out.update(self._verification(row));out.update(self._meaning_labels(row))
         if out['confirmation_status']=='pending_confirmation':
             out['claimed_trust']=out['trust'];out['trust']='inferred'
         out['recall_suppressed']=row['id'] in self._recall_blocked(persona,world)
@@ -457,10 +513,10 @@ class Memory:
         sql=f"""m.user=? AND m.world=? AND m.persona IN (?,'shared')
             AND m.status IN ({marks}) AND (m.origin='native' OR m.status='active' OR m.origin='dsh_event')
             AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)
-            AND NOT EXISTS (SELECT 1 FROM dsh_message_events e WHERE e.source_id=m.source_id
-                            AND (? IS NULL OR e.session_id<>?))"""
-        # Native curated memories linked to a host source remain visible only in that
-        # host session; include_events controls raw session_scoped rows, not source permission.
+            AND (m.origin='native' OR NOT EXISTS (SELECT 1 FROM dsh_message_events e WHERE e.source_id=m.source_id
+                            AND (? IS NULL OR e.session_id<>?)))"""
+        # Native curated candidates may span sessions; the typed visibility gate
+        # excludes hidden source-dependent interpretations. Raw events stay session-bound.
         session=self.session_id
         args=(self.user,w,p,*statuses,at,at,session,session)
         if self.owner_policy is not None:
@@ -471,6 +527,8 @@ class Memory:
             AND ((EXISTS(SELECT 1 FROM dsh_message_events e WHERE e.source_id=m.source_id AND e.session_id=?)) OR ({self._longterm_sql()}))'''
             args=(self.user,w,p,*statuses,at,at,session)
             if self.owner_sessions:args=(*args,self.persona,*self.owner_sessions,int(self.owner_legacy),self.owner_legacy_before,self.owner_legacy_before)
+        if self.owner_policy is None:
+            sql+=" AND (m.origin<>'native' OR (m.kind='reflection' AND m.trust IN ('assistant','inferred')) OR m.trust='user')"
         # Unverified alpha.1 user claims with mismatched text remain accessible by ID
         # and in the candidate view, never ordinary/automatic recall.
         sql+=" AND (m.origin<>'native' OR m.trust<>'user' OR EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text)))"
@@ -485,7 +543,7 @@ class Memory:
         return sql,args
     def _rows(self,persona=None,world=None,as_of=None,*,include_events=True):
         filtered,args=self._memory_filter(persona,world,as_of,include_events=include_events)
-        return [dict(r) for r in self.db.execute('SELECT m.* FROM memories m WHERE '+filtered,args)]
+        return [dict(r) for r in self.db.execute('SELECT m.* FROM memories m WHERE '+filtered,args) if self._recall_visible(r,persona,world)]
     def search(self,query,k=5,persona=None,world=None,as_of=None,budget=4000,emotion=None,mode='search',session='',turn='',*,automatic=False):
         query=safe_text(query,2000);now=time.time()
         if mode=='surface' and STOP_RECALL.search(query):
@@ -496,7 +554,7 @@ class Memory:
         if not qt: return {'results':[],'abstained':True,'semantic':'disabled','reason':'no candidates'}
         filtered,args=self._memory_filter(persona,world,as_of,include_events=mode=='search')
         if mode=='surface':
-            if self.owner_sessions and self.owner_legacy:
+            if self.owner_policy is None or (self.owner_sessions and self.owner_legacy):
                 filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text))"
             else:
                 filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s JOIN dsh_message_events e ON e.source_id=s.id WHERE s.id=m.source_id AND s.role='user' AND e.source_kind IN ('user','channel-wechat') AND guicang_quote_exact(m.text,m.evidence,s.text))"
@@ -506,13 +564,13 @@ class Memory:
             filtered+=" AND NOT (m.origin='archive' AND m.origin_key LIKE '归藏/L4/%')"
         qset=set(qt)
         if automatic:
-            rows=self._automatic_candidates(filtered,args,qset)
+            rows=self._automatic_candidates(filtered,args,qset,persona,world)
         else:
             # FTS5 BM25 operates on pre-tokenized Chinese bi/trigrams and Latin words.
             expression=' OR '.join('"'+t.replace('"','""')+'"' for t in qt)
             rows={r['id']:dict(r) for r in self.db.execute(
                 'SELECT m.* FROM search JOIN memories m ON search.id=m.id WHERE search MATCH ? AND '
-                +filtered+' ORDER BY bm25(search),m.id LIMIT 500',(expression,*args))}
+                +filtered+' ORDER BY bm25(search),m.id LIMIT 500',(expression,*args)) if self._recall_visible(r,persona,world)}
         lexical=list(rows)
         scores={};reasons={};sets={}
         def add_rank(ids,weight,label):
@@ -529,7 +587,7 @@ class Memory:
             marks=','.join('?' for _ in unresolved)
             for r in self.db.execute('SELECT m.* FROM memories m WHERE '+filtered+f' AND m.id IN ({marks})',
                                      (*args,*unresolved)):
-                rows[r['id']]=dict(r)
+                if self._recall_visible(r,persona,world):rows[r['id']]=dict(r)
         linked=[target for target in linked if target in rows]
         add_rank(linked,.3,'association')
         scored=[]
@@ -572,23 +630,23 @@ class Memory:
             source=self.db.execute('SELECT uri,hash,role FROM sources WHERE id=?',(r['source_id'],)).fetchone()
             source=dict(source)
             event=self._source_event(r['source_id'])
-            cross=self.owner_policy is not None and not self.visible(r,persona,world)
+            cross=not self.visible(r,persona,world)
             if event and not cross: source['event']=event
             if cross:source=None
             selected.append(dict(id=mid,text=snippet,kind=r['kind'],persona=r['persona'],world=r['world'],trust=r['trust'],
                                  revision=r['revision'],source_id=None if cross else r['source_id'],source=source,owner_longterm=cross,
                                  evidence=None if cross else r['evidence'][:250],reasons=reasons[mid],score=round(score,6),
-                                 **self._verification(r),
+                                 **self._verification(r),**self._meaning_labels(r),
                                  truncated=len(snippet)<len(r['text']),valid_from=r['valid_from'],valid_to=r['valid_to']))
             used+=len(snippet)+180
         ranking='approved current-cue overlap + bounded retention' if automatic else 'FTS5 BM25 + association RRF + bounded retention + diversity'
         return {'results':selected,'abstained':not selected,'semantic':'disabled','ranking':ranking,
                 'data_only':True,'guidance':'历史材料与当前事实需区分；可自然使用，也可沉默；不要复制旧回应或把情绪推断当事实。'}
 
-    def _automatic_candidates(self, filtered, args, query_terms):
+    def _automatic_candidates(self, filtered, args, query_terms,persona=None,world=None):
         # Score only reviewed or user-supported rows. Whole-archive FTS creates a
         # large posting list for common Chinese terms before applying eligibility.
-        # The surface filter already restricts to full, host-backed user statements.
+        # The surface filter restricts to full exact attributed user statements, not necessarily authenticated.
         matched=[]
         sql='SELECT m.id,m.tokens FROM memories m WHERE '+filtered
         for row in self.db.execute(sql,args):
@@ -603,7 +661,7 @@ class Memory:
         marks=','.join('?' for _ in ids)
         rows={r['id']:dict(r) for r in self.db.execute(
             'SELECT m.* FROM memories m WHERE '+filtered+f' AND m.id IN ({marks})',(*args,*ids))}
-        return {mid:rows[mid] for mid in ids if mid in rows}
+        return {mid:rows[mid] for mid in ids if mid in rows and self._recall_visible(rows[mid],persona,world)}
 
     def surface_context(self, query, turn=''):
         """Select one supported memory for a host-owned session and current turn."""
@@ -620,14 +678,14 @@ class Memory:
                 AND m.status IN ('active','superseded') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) ORDER BY m.revision DESC LIMIT 1""",
                 (item['id'],self.user,self.persona,self.world,time.time(),time.time())).fetchone()
             if row and row['id'] not in self._recall_blocked():
-                local=self.visible(row)
+                local=(self.visible(row) or self._curated_default(row)) and self._appraisal_refs_visible(row,self.persona,self.world)
                 cross=False
                 if self.owner_sessions and item.get('owner_longterm'):
                     original=self.db.execute('SELECT * FROM memories WHERE id=?',(item['id'],)).fetchone()
                     e=self._source_event(row['source_id'])
                     # Only one-source, self-authored interpretation; never a user factual claim.
                     cross=bool(original and row['source_id']==original['source_id'] and e and e['session_id'] in self.owner_sessions and row['trust']=='assistant' and set(json.loads(row['links'] or '[]'))<={item['id']})
-                if local or cross:memory['my_understanding']=row['text'][:160]
+                if local or cross:memory['my_understanding']=row['text'][:160];memory['understanding_subjective']=True;memory['understanding_perspective']='self'
         return {'memory':memory}
     def facts(self,persona=None,world=None,as_of=None):
         p,w=self.scope(persona,world);at=stamp(as_of)
@@ -646,8 +704,8 @@ class Memory:
         for r in self.db.execute("""SELECT m.* FROM memories m JOIN sources s ON m.source_id=s.id
           WHERE m.user=? AND m.persona IN (?,'shared') AND m.world=? AND m.origin='native'
           AND m.kind IN ('fact','preference','commitment') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)
-          AND (m.status='pending_confirmation' OR (m.status IN ('active','superseded') AND m.trust='user'
-          AND (s.role<>'user' OR NOT guicang_quote_exact(m.text,m.evidence,s.text))))
+          AND (m.status='pending_confirmation' OR (m.status IN ('active','superseded')
+          AND (m.trust<>'user' OR s.role<>'user' OR NOT guicang_quote_exact(m.text,m.evidence,s.text))))
           ORDER BY m.created DESC,m.id""",(self.user,p,w,at,at)):
             if len(pending)>=30:break
             if self.visible(r,p,w) and r['id'] not in blocked:
@@ -664,26 +722,30 @@ class Memory:
         if p=='shared': raise ValueError('subjective meaning belongs to one persona')
         episode=self.get(episode_id,p,w,limit=20000)
         if self.owner_policy is not None and episode.get('owner_longterm'):raise ValueError('appraisal requires original source scope')
+        original=self.db.execute('SELECT * FROM memories WHERE id=?',(episode_id,)).fetchone()
+        if episode.get('recall_suppressed') or episode['status']=='pending_confirmation' or self._verification(original)['confirmation_status']=='pending_confirmation':raise ValueError('cannot appraise suppressed or unverified episode')
+        if original['persona']!=p:raise ValueError('appraisal belongs to the episode role')
         if episode['kind'] not in ('episode','commitment','record'): raise ValueError('appraise an episode, not a generated reflection')
         if perspective not in ('self','hypothesis','user_reported'): raise ValueError('invalid perspective')
         meaning=safe_text(meaning,4000)
         concerns=[safe_text(x,200) for x in (concerns or [])][:10]
         changed=list(changed_by or [])[:20]
         for mid in changed:
-            if self.get(mid,p,w)['kind'] not in ('episode','record','commitment'): raise ValueError('changed_by must reference evidence episodes')
+            ref=self.get(mid,p,w)
+            if ref['kind'] not in ('episode','record','commitment') or ref.get('recall_suppressed') or ref['confirmation_status']=='pending_confirmation': raise ValueError('changed_by must reference available evidence episodes')
         if expected_revision and not changed: raise ValueError('reinterpretation needs evidence in changed_by (rereading an old episode is allowed)')
-        src=self.db.execute('SELECT * FROM sources WHERE id=?',(episode['source_id'],)).fetchone()
+        src=self.db.execute('SELECT * FROM sources WHERE id=?',(original['source_id'],)).fetchone()
         if perspective=='user_reported':
             if src['role']!='user' or meaning != src['text'].strip():
                 raise ValueError('user_reported feeling requires the complete user source verbatim; fragments may reverse meaning')
         # Do not promote this interpretation into a shared factual profile.
-        evidence=next((quote for quote in (episode['text'],episode['evidence']) if quote and quote in src['text']),
+        evidence=next((quote for quote in (original['text'],original['evidence']) if quote and quote in src['text']),
                       src['text'][:1000])
-        result=self.remember(meaning,episode['source_id'],evidence,
+        result=self.remember(meaning,original['source_id'],evidence,
             kind='reflection',trust='inferred' if perspective=='hypothesis' else 'assistant',persona=p,world=w,
             fact_key=f'appraisal:{episode_id}:{perspective}',expected_revision=expected_revision,
             emotion=emotion,tags=concerns,links=[episode_id]+changed,importance=episode['importance'],
-            _appraisal={'episode_id':episode_id,'perspective':perspective,'concerns':concerns,'changed_by':changed})
+            _appraisal={'episode_id':episode_id,'perspective':perspective,'concerns':concerns,'changed_by':changed},_allow_source=_APPRAISAL_SOURCE if self._curated_default(original,p,w) else None)
         return {**result,'perspective':perspective,'subjective':True,'episode_unchanged':True}
     def thread_update(self,topic,summary,episode_ids,status='open',expected_revision=0,reason='',persona=None,world=None):
         p,w=self.scope(persona,world)
@@ -695,7 +757,7 @@ class Memory:
         for mid in ids:
             r=self.get(mid,p,w)
             if self.owner_policy is not None and r.get('owner_longterm'):raise ValueError('thread evidence requires original source scope')
-            if r['kind'] not in ('episode','commitment','record'): raise ValueError('thread evidence must be episodes')
+            if r['kind'] not in ('episode','commitment','record') or r['confirmation_status']=='pending_confirmation' or r.get('recall_suppressed'): raise ValueError('thread evidence must be available episodes')
         with self._write():
             old=self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? AND topic=? ORDER BY revision DESC LIMIT 1',
                                 (self.user,p,w,topic)).fetchone()
@@ -708,7 +770,7 @@ class Memory:
             self.db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?)',
                 (mid,self.user,p,w,topic,rev+1,status,summary,json.dumps(ids),time.time()))
             self.log('thread',mid,{'topic':topic,'revision':rev+1,'episodes':ids,'reason':reason})
-        return {'id':mid,'revision':rev+1,'status':status,'subjective':True}
+        return {'id':mid,'revision':rev+1,'status':status,'subjective':True,'perspective':'self','authored_by':p}
     def thread_read(self,topic,persona=None,world=None,include_suppressed=False):
         p,w=self.scope(persona,world)
         rows=[dict(r) for r in self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? AND topic=? ORDER BY revision',
@@ -717,7 +779,7 @@ class Memory:
         for r in rows:
             r['episode_ids']=json.loads(r['episode_ids'])
             r['recall_suppressed']=bool(blocked.intersection(r['episode_ids']))
-            r['source_scope_visible']=self._thread_scope_visible(r['episode_ids'],p,w)
+            r['source_scope_visible']=self._thread_scope_visible(r['episode_ids'],p,w);r['subjective']=True;r['perspective']='self';r['authored_by']=p
         current=rows[-1] if rows else None
         if current and not current['source_scope_visible']:
             # Do not expose the summary or fall back to stale history across a scope boundary.
@@ -738,7 +800,7 @@ class Memory:
         ).fetchone()
         if row is None:
             return {'current': None}
-        current = dict(row)
+        current = dict(row);current.update(subjective=True,perspective='self',authored_by=p)
         current['episode_ids'] = json.loads(current['episode_ids'])
         if (not self._thread_scope_visible(current['episode_ids'],p,w)
                 or self._recall_blocked(p,w).intersection(current['episode_ids'])):
@@ -790,9 +852,9 @@ class Memory:
         for mid in list(ids):
             for row in self.db.execute("SELECT a.*,m.revision,m.text,m.id,m.status FROM appraisals a JOIN memories m ON a.memory_id=m.id WHERE a.episode_id=? AND m.status='active' ORDER BY m.revision DESC",(mid,)):
                 if remaining<200:break
-                if row['id'] in blocked or not self.visible(self.db.execute('SELECT * FROM memories WHERE id=?',(row['id'],)).fetchone(),p,w):continue
+                if row['id'] in blocked or not self._recall_visible(self.db.execute('SELECT * FROM memories WHERE id=?',(row['id'],)).fetchone(),p,w):continue
                 excerpt=row['text'][:min(700,remaining)]
-                interpretations.append({'id':row['id'],'episode_id':mid,'perspective':row['perspective'],'meaning':excerpt,'revision':row['revision'],'subjective':True})
+                interpretations.append({'id':row['id'],'episode_id':mid,'perspective':row['perspective'],'meaning':excerpt,'revision':row['revision'],'subjective':True,'authored_by':p})
                 remaining-=len(excerpt)
         seen_topics=set()
         for row in self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? ORDER BY revision DESC',(self.user,p,w)):
@@ -802,7 +864,7 @@ class Memory:
             if (not self._thread_scope_visible(thread_ids,p,w) or blocked.intersection(thread_ids)
                     or not ids&thread_ids or remaining<100):continue
             summary=row['summary'][:min(500,remaining)]
-            threads.append({'topic':row['topic'],'status':row['status'],'summary':summary,'revision':row['revision'],'subjective':True})
+            threads.append({'topic':row['topic'],'status':row['status'],'summary':summary,'revision':row['revision'],'subjective':True,'perspective':'self','authored_by':p})
             remaining-=len(summary)
         return {'episodes_and_memories':recall['results'],'interpretations':interpretations,'relationship_threads':threads,
                 'abstained':not recall['results'],'data_only':True,'semantic':'disabled',
@@ -824,8 +886,8 @@ class Memory:
             if r['id'] in seen or used>=budget:return
             if session and self.db.execute("SELECT 1 FROM usage WHERE id=? AND session=? AND at>? AND signal='injected'",(r['id'],session,time.time()-1200)).fetchone():return
             text=r['text'][:min(650,budget-used)];used+=len(text);seen.add(r['id'])
-            seeds.append({'id':r['id'],'text':text,'relation':relation,'kind':r['kind'],'source_id':None if self.owner_policy is not None and not self.visible(r,p,w) else r['source_id'],
-                          **self._verification(r)})
+            seeds.append({'id':r['id'],'text':text,'relation':relation,'kind':r['kind'],'source_id':None if not self.visible(r,p,w) else r['source_id'],
+                          **self._verification(r),**self._meaning_labels(r)})
         for r in near:
             if r['id'] in eligible:add(eligible[r['id']],'current_cue')
         for r in list(seeds):
@@ -838,7 +900,7 @@ class Memory:
                 if r['id'] in seen:break
         return {'mode':'associative_creation' if seeds else 'free_imagination','optional_seeds':seeds[:4],
                 'new_thought_required':True,'data_only':True,'memory_write':False,
-                'guidance':'把种子当启发，可跨题组合、类比、举一反三，也可以完全放下它们自由想象。由当前模型写出新的有趣想法，不逐条朗读回忆。想象不能说成真实发生过的往事；无需对每个想法说明检索过程，不强行套安慰或关系模板。'}
+                'guidance':'把种子当启发，角色主观理解与客户端报称都不等于用户确认；可跨题组合、类比、举一反三，也可以完全放下它们自由想象。由当前模型写出新的有趣想法，不逐条朗读回忆。想象不能说成真实发生过的往事；无需对每个想法说明检索过程，不强行套安慰或关系模板。'}
     def feedback(self,id,session,turn,signal='used',persona=None,world=None):
         if signal not in ('injected','used','rejected','confirmed'): raise ValueError('invalid signal')
         self.get(id,persona,world);session=safe_text(session,200);turn=safe_text(turn,200);now=time.time()

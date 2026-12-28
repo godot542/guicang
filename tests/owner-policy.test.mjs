@@ -49,3 +49,29 @@ test('owner policy on actual public DSH apply: one scoped authorization, recall 
    assert.equal((await call('guicang_search',{query:'green meadow'},b)).results.length,0);
  }finally{end()}
 });
+test('default actual DSH memory: curated peer recall and role interpretation, raw sources remain in own session',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'guicang-alpha4-default-'));process.env.DSH_HOME=path.join(root,'dsh');
+ const archive=path.join(root,'archive');fs.mkdirSync(path.join(archive,'归藏'),{recursive:true});
+ const {ctx,tools,hooks,emit,session}=host(),a=session('A'),b=session('B');
+ const end=apply(ctx,{archiveRoot:archive,memoryDataDir:path.join(root,'db'),memoryPersona:'demo',memoryUser:'demo-user',memoryPython:process.env.GUICANG_PYTHON||'python3',appendToL4:true,memorySurface:true,injectStructure:false});
+ try{
+  for(let i=0;i<100&&!tools.has('guicang_search');i++)await sleep(25);
+  assert.ok(tools.has('guicang_search'));
+  const call=(n,arg,s)=>tools.get(n).execute(arg,{agent:{session:s},signal:new AbortController().signal});
+  const text='We saw synthetic blue sailboats.';
+  emit('session/event',a,{type:'user/message',time:Date.now(),seq:1,data:user('m1',text)});
+  const sid=hash(['host-event','demo-user','demo','real',hash('A\0m1')].join('\0'));
+  let source;for(let i=0;i<60;i++){source=await call('guicang_source_read',{source_id:sid},a);if(source.text)break;await sleep(40)}
+  assert.equal(source.text,text);
+  const m=await call('guicang_remember',{text,source_id:sid,evidence:text,trust:'user',kind:'episode'},a);assert.ok(m.id);
+  const c=await call('guicang_search',{query:'blue sailboats'},b);assert.equal(c.results[0].id,m.id);assert.equal(c.results[0].source_id,null);
+  assert.ok((await call('guicang_source_read',{source_id:sid},b)).error);
+  const a1=await call('guicang_appraise',{episode_id:m.id,meaning:'I feel a quiet connection.'},b);assert.equal(a1.subjective,true);
+  emit('agent/inbox/claimed',{agent:{session:b},message:user('cue','blue sailboats'),turn:1});
+  const assemble=()=>hooks.get('system-prompt/assemble')[0]({}, {agent:{session:b},signal:new AbortController().signal},async()=>({contexts:[{name:'guicang:surface-memory',text:''}]}));
+  assert.match((await assemble()).contexts[0].text,/quiet connection/);
+  emit('agent/inbox/claimed',{agent:{session:b},message:user('stop','do not mention blue sailboats'),turn:1});
+  assert.equal((await assemble()).contexts[0].text,'');
+  assert.equal((await call('guicang_search',{query:'blue sailboats'},b)).recall_paused,true);
+ }finally{end()}
+});

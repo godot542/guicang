@@ -8,7 +8,7 @@ class StdioMcp:
         self.p=subprocess.Popen(argv+["mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf8",bufsize=1)
         self.i=0
         result=self.rpc("initialize",{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"review3","version":"1"}})
-        assert result["serverInfo"]["version"]=="0.2.0-alpha.3"
+        assert result["serverInfo"]["version"]=="0.2.0-alpha.4"
         assert len(self.rpc("tools/list",{})["tools"])==15
     def rpc(self,method,params):
         self.i+=1; self.p.stdin.write(json.dumps({"jsonrpc":"2.0","id":self.i,"method":method,"params":params})+"\n");self.p.stdin.flush()
@@ -86,7 +86,8 @@ class Review3(unittest.TestCase):
             a,_=self.add("I prefer black tea.","tea","2020-01-01",source=sid,legacy=one)
             self.assertTrue(a["confirmed_by_host"])
             self.assertEqual(len(one.call("guicang_facts_current")["confirmed"]),1)
-            self.assertEqual(len(two.call("guicang_facts_current")["confirmed"]),0)
+            self.assertEqual(len(two.call("guicang_facts_current")["confirmed"]),1)
+            self.assertIsNone(two.call("guicang_facts_current")["confirmed"][0]["source_id"])
             self.assertIn("error",two.call("guicang_source_read",{"source_id":sid}))
             self.assertIn("error",one.call("guicang_remember",{"text":"I prefer black tea.","evidence":"I prefer black tea.","source_id":sid,"trust":"user","kind":"preference","persona":"shared"}))
         finally:one.close();two.close()

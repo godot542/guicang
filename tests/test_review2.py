@@ -10,12 +10,12 @@ class IndependentReview(unittest.TestCase):
         self.i=0
     def tearDown(self):
         self.m.close();self.tmp.cleanup()
-    def host(self,text,kind='episode'):
+    def host(self,text,kind='episode',curated=True):
         self.i+=1;mid='m'+str(self.i)
         out=self.m.ingest_dsh([dict(session_id='personal',message_id=mid,role='user',source_kind='user',text=text,occurred_at=time.time(),seq=self.i)])
         self.assertEqual(out['accepted'],1)
         sid=digest('\0'.join(('host-event','local-user','demo','real',digest('personal'+'\0'+mid))))
-        return self.m.remember(text,sid,text,kind=kind,trust='user')['id'],sid
+        return (self.m.remember(text,sid,text,kind=kind,trust='user')['id'] if curated else 'gd_'+sid),sid
     def reported(self,text):
         sid=self.m.record(text,'fixture:'+text)['source_id']
         return self.m.remember(text,sid,text,kind='episode',trust='user')['id']
@@ -29,7 +29,7 @@ class IndependentReview(unittest.TestCase):
         self.assertEqual(self.m.experience_context('以后不要再主动提湖边散步了')['episodes_and_memories'],[])
         self.assertTrue(any('湖边散步' in x['text'] for x in self.m.search('湖边散步')['results']))
     def test_cross_session_summary_cannot_launder_raw_or_reveal_suppressed(self):
-        i,sid=self.host('虚构私有标记:湖边散步。')
+        i,sid=self.host('虚构私有标记:湖边散步。',curated=False)
         self.m.thread_update('主题','虚构私有标记:湖边散步。',[i])
         self.assertIn('虚构私有标记',self.m.thread_read('主题')['current']['summary'])
         with self.assertRaises(ValueError):
@@ -44,7 +44,7 @@ class IndependentReview(unittest.TestCase):
                 self.assertNotIn('虚构私有标记',json.dumps(result,ensure_ascii=False))
         finally:other.close()
     def test_mixed_thread_and_chat_context_fail_closed_when_one_source_hidden(self):
-        hidden,_=self.host('虚构私有标记:海边灯塔。')
+        hidden,_=self.host('虚构私有标记:海边灯塔。',curated=False)
         public=self.reported('独立星空公园。')
         self.m.thread_update('混合','虚构私有标记:海边灯塔+星空公园',[hidden,public])
         self.m.thread_update('我对聊天分寸的理解','虚构私有标记:海边灯塔',[hidden])

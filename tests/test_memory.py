@@ -46,7 +46,7 @@ class MemoryContracts(unittest.TestCase):
         self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},persona='beta',session='s1')['memory'])
         self.call('guicang_feedback',{'id':e['id'],'session':'s1','turn':'1','signal':'injected'},session='s1')
         self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},session='s1')['memory'])
-        self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},session='s2')['memory'])
+        self.assertEqual(self.req('surface-context',{'query':'海边晚霞'},session='s2')['memory']['id'],e['id'])
         observed('s2','m2')
         self.assertIsNotNone(self.req('surface-context',{'query':'海边晚霞'},session='s2')['memory'])
     def test_raw_archive_never_surfaces_across_session(self):

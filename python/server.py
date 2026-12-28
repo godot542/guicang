@@ -13,7 +13,7 @@ TOOLS=[
        'mode':{'type':'string','enum':['search','surface']},'session':S,'turn':S,**SCOPE},['query']),'search'),
  ('guicang_record','保存本轮真实原文作为证据。source_uri 填会话/消息标识，不要伪造或转述成原话。此来源由客户端报告，不代表服务端验证过作者。',
   obj({'text':S,'source_uri':S,'speaker':{'type':'string','enum':['user','assistant','tool']},**SCOPE},['text','source_uri']),'record'),
- ('guicang_remember','从证据写入记忆。trust:user 仅整条原文逐字复制；转述或局部摘句进入待确认候选，不替代现有事实。客户端 record 不是认证；仅宿主索引的真人整条原话可标 host_user_exact。更改同一 fact_key 需先读当前版本并填 expected_revision。',
+ ('guicang_remember','从证据写入记忆。自己的理解用 reflection（assistant 或 inferred）或 appraise，不能用推测写事实；未核实的事件/事实转述只是候选。trust:user 仅整条原文逐字复制；转述或局部摘句进入待确认候选，不替代现有事实。客户端 record 不是认证；仅宿主索引的真人整条原话可标 host_user_exact。更改同一 fact_key 需先读当前版本并填 expected_revision。',
   obj({'text':S,'source_id':S,'evidence':S,'kind':{'type':'string','enum':['fact','episode','reflection','commitment','preference','dream']},
        'trust':{'type':'string','enum':['inferred','assistant','user']},'fact_key':S,'valid_from':S,'valid_to':S,'expected_revision':I,
        'importance':N,'emotion':{'type':'object','additionalProperties':N},'tags':{'type':'array','items':S},'links':{'type':'array','items':S},**SCOPE},['text','source_id','evidence']),'remember'),
@@ -97,12 +97,13 @@ def audit_confirmation(data_dir,user,persona,world):
     try:
         db.execute('PRAGMA query_only=ON')
         counts={};statuses={};total=0
-        for row in db.execute("""SELECT m.text,m.evidence,m.trust,m.status,s.role,s.text AS source_text,e.source_kind
+        for row in db.execute("""SELECT m.text,m.evidence,m.trust,m.status,m.kind,s.role,s.text AS source_text,e.source_kind
           FROM memories m LEFT JOIN sources s ON m.source_id=s.id LEFT JOIN dsh_message_events e ON e.source_id=m.source_id
           WHERE m.user=? AND m.persona IN (?,'shared') AND m.world=? AND m.origin='native'""",(user,persona,world)):
             src={'role':row['role'],'text':row['source_text']} if row['role'] is not None else None
             event={'source_kind':row['source_kind']} if row['source_kind'] is not None else None
-            state=verification(row['text'],row['evidence'],row['trust'],row['status'],src,event)['confirmation_status']
+            effective='pending_confirmation' if row['kind'] in ('fact','preference','episode','commitment') and row['trust']!='user' else row['status']
+            state=verification(row['text'],row['evidence'],row['trust'],effective,src,event)['confirmation_status']
             counts[state]=counts.get(state,0)+1
             status=row['status'] if row['status'] in ('active','superseded','retired','session_scoped','pending_confirmation') else 'unknown_status'
             statuses[status]=statuses.get(status,0)+1;total+=1
