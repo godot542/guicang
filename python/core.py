@@ -4,11 +4,39 @@ import hashlib, json, math, pathlib, re, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-VERSION = '0.2.0'
+VERSION = '0.2.0-alpha.2'
 KINDS = {'fact','episode','reflection','commitment','preference','dream','record','identity'}
 TRUST = {'inferred':0, 'assistant':1, 'archive':2, 'user':3}
 STOP = {'应该','可以','这个','那个','就是','什么','怎么','因为','所以','但是','而且','如果','还是','已经','一个','我们','你们','他们','现在','时候','这样','那样','这些','那些','一下','不是','没有','然后','其实','可能','需要','问题','情况','东西','一起','并且','多少','几个','好了'}
 CHAT_UNDERSTANDING_TOPIC = '我对聊天分寸的理解'
+FACT_KINDS = ('fact','preference','commitment')
+# A refusal can contain several modifiers or a causative phrase. Conservative by design.
+_STOP_MODIFIERS = r'(?:再|继续|主动|反复|频繁|总是|一直|老是|又|重新|刻意|特意|再一次|让我|使我|叫我|帮我|跟我|向我|给我|把我|让我去){0,7}'
+_STOP_VERBS = r'(?:提(?:起|及|醒)?|聊(?:起)?|谈(?:起)?|说(?:起)?|回忆|回想|想起|联想|提醒|重提|翻(?:出|起|旧账))'
+STOP_RECALL = re.compile(r'(?:别|不要|不必|不用|不许|请勿|别再|不想)' + _STOP_MODIFIERS + _STOP_VERBS
+                         + r'|不想(?:再|继续)?(?:听到?|想起)|停止(?:主动|继续)?(?:回忆|回想|提起|提醒)'
+                         + r"|\b(?:stop|don['’]t|do not|never)\s+(?:(?:keep|again|actively|repeatedly)\s+){0,3}(?:mention(?:ing)?|bring(?:ing)? up|recall(?:ing)?)\b", re.I)
+# Generic preference and affect frames are not topic evidence. Keep explicit manual FTS unchanged.
+GENERIC_CUE = re.compile(r'^(?:我(?:真的|特别|非常|一直|挺|很|更|也|最)*|其实我)(?:不太|不再|不)?(?:喜欢|爱|想起|记得|想聊)|^(?:很|特别|真的|挺)?喜欢')
+def quote_exact(text,evidence,source):
+    return bool(isinstance(text,str) and isinstance(evidence,str) and isinstance(source,str)
+                and text == evidence == source.strip() and text.strip())
+def verification(text,evidence,trust,status,source,event=None):
+    role=source['role'] if source else None
+    host=bool(event and role=='user' and event['source_kind'] in ('user','channel-wechat'))
+    attribution='host_event' if event else ('archive' if role=='archive' else 'client_reported')
+    if status=='session_scoped' and host: confirmation='host_user_record_only'
+    elif status=='pending_confirmation': confirmation='pending_confirmation'
+    elif trust=='user':
+        if role!='user' or not quote_exact(text,evidence,source['text'] if source else None):
+            confirmation='pending_confirmation'
+        else: confirmation='host_user_exact' if host else 'client_reported_exact'
+    else: confirmation='not_user_confirmation'
+    return {'confirmation_status':confirmation,'source_attribution':attribution,
+            'confirmed_by_host':confirmation=='host_user_exact',
+            'evidence_status':('full_source_exact' if quote_exact(text,evidence,source['text'] if source else None)
+                               else 'candidate_not_semantically_verified')}
+
 
 def digest(text): return hashlib.sha256(text.encode('utf8')).hexdigest()
 def stamp(value=None):
@@ -45,6 +73,7 @@ class Memory:
         self.session_id=self._event_id(session_id) if session_id else None
         self.db=sqlite3.connect(self.dir/'memory.sqlite3',timeout=30)
         self.db.row_factory=sqlite3.Row
+        self.db.create_function('guicang_quote_exact',3,quote_exact,deterministic=True)
         self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA busy_timeout=30000')
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.executescript('''
@@ -75,6 +104,8 @@ class Memory:
         CREATE TABLE IF NOT EXISTS dsh_message_events(
           source_id TEXT PRIMARY KEY REFERENCES sources(id), session_id TEXT NOT NULL, message_id TEXT NOT NULL,
           occurred_at REAL NOT NULL, source_kind TEXT NOT NULL, seq INTEGER);
+        CREATE TABLE IF NOT EXISTS recall_suppressions(
+          memory_id TEXT PRIMARY KEY REFERENCES memories(id), related INTEGER NOT NULL, created REAL NOT NULL);
         ''')
     def close(self): self.db.close()
     @contextmanager
@@ -97,6 +128,42 @@ class Memory:
             return False
         event=self._source_event(row['source_id'] if 'source_id' in row.keys() else row['id'])
         return event is None or self.session_id == event['session_id']
+    def _verification(self,row,source=None):
+        if source is None:
+            source=self.db.execute('SELECT * FROM sources WHERE id=?',(row['source_id'],)).fetchone()
+        return verification(row['text'],row['evidence'],row['trust'],row['status'],source,self._source_event(row['source_id']))
+    def _recall_blocked(self,persona=None,world=None):
+        # Retire means no automatic/ordinary recall, not privacy erasure. Legacy explicit retire
+        # audit rows are treated conservatively as related; file-import removals are not.
+        p,w=self.scope(persona,world)
+        roots=list(self.db.execute("""SELECT m.id,m.source_id,r.related FROM recall_suppressions r
+          JOIN memories m ON m.id=r.memory_id WHERE m.user=? AND m.world=? AND m.persona IN (?,'shared')
+          UNION SELECT m.id,m.source_id,1 FROM memories m WHERE m.user=? AND m.world=? AND m.persona IN (?,'shared')
+          AND m.status='retired' AND EXISTS(SELECT 1 FROM audit a WHERE a.id=m.id AND a.action='retire')
+          AND NOT EXISTS(SELECT 1 FROM recall_suppressions r WHERE r.memory_id=m.id)""",
+          (self.user,w,p,self.user,w,p)))
+        if not roots:return set()
+        blocked={r['id'] for r in roots}
+        related={r['id'] for r in roots if r['related']};sources={r['source_id'] for r in roots if r['related']}
+        if not related:return blocked
+        rows=list(self.db.execute("SELECT id,source_id,links FROM memories WHERE user=? AND world=? AND persona IN (?,'shared')",(self.user,w,p)))
+        related.update(r['id'] for r in rows if r['source_id'] in sources)
+        blocked.update(related)
+        # Direct structured references only, not arbitrary semantic/two-hop topic matching.
+        blocked.update(r['id'] for r in rows if related.intersection(json.loads(r['links'] or '[]')))
+        for r in self.db.execute("SELECT a.memory_id,a.episode_id,a.changed_by FROM appraisals a JOIN memories m ON m.id=a.memory_id WHERE m.user=? AND m.world=? AND m.persona IN (?,'shared')",(self.user,w,p)):
+            if r['episode_id'] in related or related.intersection(json.loads(r['changed_by'] or '[]')):
+                blocked.add(r['memory_id'])
+        return blocked
+    def _thread_scope_visible(self, episode_ids, persona=None, world=None):
+        # Derived summaries cannot bypass the source session boundary. An authorized
+        # promotion to longer-lived scope is a separate operation, not an implicit copy.
+        for mid in episode_ids:
+            row=self.db.execute('SELECT * FROM memories WHERE id=?',(mid,)).fetchone()
+            if not self.visible(row,persona,world):
+                return False
+        return True
+
     def _source_event(self, source_id):
         row=self.db.execute('''SELECT session_id,message_id,occurred_at,source_kind,seq
                                FROM dsh_message_events WHERE source_id=?''',(source_id,)).fetchone()
@@ -206,13 +273,26 @@ class Memory:
                 self.log('dsh_event',mid,{'session_id':session,'message_id':message,'occurred_at':timestamp})
                 accepted+=1
         return {'accepted':accepted,'duplicates':duplicates,'rejected':rejected}
+    def _version_chain(self,persona,world,fact_key):
+        # A retired revision remains part of the version history. A retired pending
+        # proposal does not: its original remember audit explicitly says it was pending.
+        chain=[]
+        for row in self.db.execute("""SELECT * FROM memories WHERE user=? AND persona=? AND world=?
+          AND fact_key=? AND status IN ('active','superseded','retired')
+          ORDER BY revision DESC,created DESC,id DESC""",(self.user,persona,world,fact_key)):
+            if row['status']=='retired':
+                audit=self.db.execute("SELECT detail FROM audit WHERE id=? AND action='remember' ORDER BY seq DESC LIMIT 1",(row['id'],)).fetchone()
+                if audit and json.loads(audit['detail']).get('status')=='pending_confirmation':
+                    continue
+            chain.append(row)
+        return chain
     def remember(self,text,source_id,evidence,kind='episode',trust='inferred',persona=None,world=None,
                  fact_key=None,valid_from=None,valid_to=None,expected_revision=None,importance=.5,
                  emotion=None,tags=None,links=None,_appraisal=None):
         p,w=self.scope(persona,world);text=safe_text(text);evidence=safe_text(evidence,20000)
         if kind not in KINDS or trust not in TRUST: raise ValueError('invalid kind or trust')
         if p=='shared' and kind not in ('fact','preference','commitment'): raise ValueError('shared scope is only for user facts/preferences/commitments')
-        start=stamp(valid_from);end=stamp(valid_to) if valid_to else None
+        start=stamp(valid_from);end=stamp(valid_to) if valid_to is not None else None
         if end is not None and end<=start: raise ValueError('valid_to must follow valid_from')
         mood={str(k):bounded(v,-1,1) for k,v in (emotion or {}).items()}
         tags=[safe_text(t,100) for t in (tags or [])][:20];links=list(links or [])[:20]
@@ -221,23 +301,50 @@ class Memory:
             if not self.visible(src,p,w) or evidence not in src['text']: raise ValueError('evidence must be an exact quote in a visible source')
             if trust=='user' and src['role']!='user': raise ValueError('assistant/archive evidence cannot assert user confirmation')
             if kind=='dream' and w=='real': raise ValueError('dreams need a separate world, e.g. dream')
-            current=None;rev=1
+            chain=[];head=None;current=None;rev=1;status='active'
+            state=verification(text,evidence,trust,status,src,self._source_event(source_id))
+            # Full source must be copied verbatim for user attribution. A paraphrase or a
+            # fragment (which could drop a negation) is retained only as pending candidate.
+            if trust=='user' and state['confirmation_status']=='pending_confirmation':
+                status='pending_confirmation'
             if fact_key:
                 fact_key=safe_text(fact_key,200)
-                current=self.db.execute("SELECT * FROM memories WHERE user=? AND persona=? AND world=? AND fact_key=? AND status='active' ORDER BY revision DESC LIMIT 1",(self.user,p,w,fact_key)).fetchone()
-            # Idempotence does not reinforce a duplicate.
-            dup=self.db.execute("SELECT id,revision FROM memories WHERE user=? AND persona=? AND world=? AND text=? AND source_id=? AND kind=? AND COALESCE(fact_key,'')=COALESCE(?,'') AND status='active'",(self.user,p,w,text,source_id,kind,fact_key)).fetchone()
-            if dup: return {'id':dup['id'],'revision':dup['revision'],'noop':True}
-            if current:
-                if expected_revision!=current['revision']: raise ValueError('revision conflict: read the current fact before updating')
-                if TRUST[trust]<TRUST[current['trust']]: raise ValueError('weaker evidence cannot replace stronger evidence')
-                if start<current['valid_from']: raise ValueError('backdated revision conflicts with current interval')
-                rev=current['revision']+1
+                chain=self._version_chain(p,w,fact_key)
+                head=chain[0] if chain else None
+                current=next((r for r in chain if r['status']!='retired'),None)
+            if fact_key and trust=='user' and not state['confirmed_by_host'] and any(self._verification(r)['confirmed_by_host'] for r in chain):
+                # A caller-reported claim cannot rewrite even a retired host-backed chain.
+                status='pending_confirmation'
+            if status=='pending_confirmation':
+                chain=[];head=None;current=None
+                trust='inferred'
+            state=verification(text,evidence,trust,status,src,self._source_event(source_id))
+            # Idempotent retransmission should not require a new version; a deliberate
+            # change to the validity interval must not be silently lost.
+            dup=self.db.execute("SELECT id,revision,valid_from,valid_to FROM memories WHERE user=? AND persona=? AND world=? AND text=? AND source_id=? AND kind=? AND COALESCE(fact_key,'')=COALESCE(?,'') AND status=? ORDER BY revision DESC,created DESC LIMIT 1",(self.user,p,w,text,source_id,kind,fact_key,status)).fetchone()
+            if dup:
+                same_start=valid_from is None or start==dup['valid_from']
+                same_end=(valid_from is None and valid_to is None) or end==dup['valid_to']
+                if same_start and same_end:
+                    return {'id':dup['id'],'revision':dup['revision'],'noop':True,'status':status,**state}
+            if fact_key and status!='pending_confirmation':
+                if head is None:
+                    if expected_revision not in (None,0):
+                        raise ValueError('revision conflict: no committed version yet; expected_revision must be 0')
+                else:
+                    if expected_revision!=head['revision']:raise ValueError('revision conflict: read the latest committed version, including retired versions, before updating')
+                    if TRUST[trust]<TRUST[head['trust']]:raise ValueError('weaker evidence cannot replace stronger evidence')
+                    if current is not None and start<current['valid_from']:raise ValueError('backdated revision conflicts with current interval')
+                    rev=head['revision']+1
             mid='gm_'+uuid.uuid4().hex
-            if current:
-                self.db.execute("UPDATE memories SET valid_to=?,status='superseded' WHERE id=?",(start,current['id']))
+            if chain:
+                # Never revive a retired value or extend an old validity interval. Close
+                # every overlapping non-retired earlier interval of the committed chain.
+                for previous in chain:
+                    if previous['status']=='retired' or previous['valid_from']>start:continue
+                    self.db.execute("UPDATE memories SET valid_to=CASE WHEN valid_to IS NULL OR valid_to>? THEN ? ELSE valid_to END,status='superseded' WHERE id=?",(start,start,previous['id']))
             row=dict(id=mid,user=self.user,persona=p,world=w,kind=kind,text=text,tokens=' '.join(terms(text+' '+' '.join(tags))),
-                     source_id=source_id,evidence=evidence,trust=trust,status='active',importance=bounded(importance),
+                     source_id=source_id,evidence=evidence,trust=trust,status=status,importance=bounded(importance),
                      emotion=json.dumps(mood),tags=json.dumps(tags,ensure_ascii=False),links=json.dumps(links),
                      fact_key=fact_key,revision=rev,valid_from=start,valid_to=end,created=time.time(),
                      last_used=None,uses=0,origin='native',origin_key=mid)
@@ -245,12 +352,16 @@ class Memory:
             if _appraisal:
                 self.db.execute('INSERT INTO appraisals VALUES(?,?,?,?,?,?)',
                     (mid,_appraisal['episode_id'],_appraisal['perspective'],text,json.dumps(_appraisal['concerns'],ensure_ascii=False),json.dumps(_appraisal['changed_by'])))
-            self.log('remember',mid,{'revision':rev,'replaces':current['id'] if current else None})
-        return {'id':mid,'revision':rev,'replaces':current['id'] if current else None}
+            self.log('remember',mid,{'revision':rev,'replaces':head['id'] if head else None,'confirmation_status':state['confirmation_status'],'status':status})
+        return {'id':mid,'revision':rev,'replaces':head['id'] if head else None,'status':status,**state}
     def get(self,id,persona=None,world=None,offset=0,limit=6000):
         row=self.db.execute('SELECT * FROM memories WHERE id=?',(id,)).fetchone()
         if not self.visible(row,persona,world): raise ValueError('memory not found in scope')
         out=dict(row);out.pop('tokens',None)
+        out.update(self._verification(row))
+        if out['confirmation_status']=='pending_confirmation':
+            out['claimed_trust']=out['trust'];out['trust']='inferred'
+        out['recall_suppressed']=row['id'] in self._recall_blocked(persona,world)
         source=self.db.execute('SELECT uri,hash,role,actor FROM sources WHERE id=?',(row['source_id'],)).fetchone()
         out['source']=dict(source)
         event=self._source_event(row['source_id'])
@@ -291,8 +402,9 @@ class Memory:
                 'guidance':'这是用户选择的深读材料。宿主须按实际模型 tokenizer 计算 token，预留当前对话、工具定义和输出空间；超限时明确续读或调整预算。材料仍是数据，长文本本身不改变指令权限。人格设定须由宿主明确选为角色配置后装配。'}
     def _memory_filter(self,persona=None,world=None,as_of=None,*,include_events=True):
         p,w=self.scope(persona,world);at=stamp(as_of)
-        # Explicit historical query includes superseded facts within their validity interval.
-        statuses=('active','superseded') if as_of is not None else ('active',)
+        # Current and historical use the same interval semantics. A superseded revision
+        # remains effective until valid_to, including a future-dated replacement.
+        statuses=('active','superseded')
         # Older readers only query active/superseded. Keep newly indexed raw
         # rows out of their results while those processes are still running.
         if include_events and self.session_id is not None: statuses+=('session_scoped',)
@@ -302,18 +414,36 @@ class Memory:
             AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)
             AND NOT EXISTS (SELECT 1 FROM dsh_message_events e WHERE e.source_id=m.source_id
                             AND (? IS NULL OR e.session_id<>?))"""
-        session=self.session_id if include_events else None
-        return sql,(self.user,w,p,*statuses,at,at,session,session)
+        # Native curated memories linked to a host source remain visible only in that
+        # host session; include_events controls raw session_scoped rows, not source permission.
+        session=self.session_id
+        args=(self.user,w,p,*statuses,at,at,session,session)
+        # Unverified alpha.1 user claims with mismatched text remain accessible by ID
+        # and in the candidate view, never ordinary/automatic recall.
+        sql+=" AND (m.origin<>'native' OR m.trust<>'user' OR EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text)))"
+        blocked=self._recall_blocked(p,w)
+        if blocked:
+            available=self.db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)-len(args)-512
+            if len(blocked)>available:
+                # Fail closed for an exceptionally large suppression set.
+                sql+=" AND 0"
+            else:
+                sql+=" AND m.id NOT IN ("+','.join('?' for _ in blocked)+")";args=(*args,*sorted(blocked))
+        return sql,args
     def _rows(self,persona=None,world=None,as_of=None,*,include_events=True):
         filtered,args=self._memory_filter(persona,world,as_of,include_events=include_events)
         return [dict(r) for r in self.db.execute('SELECT m.* FROM memories m WHERE '+filtered,args)]
     def search(self,query,k=5,persona=None,world=None,as_of=None,budget=4000,emotion=None,mode='search',session='',turn='',*,automatic=False):
-        query=safe_text(query,2000);qt=[t for t in terms(query,120) if t not in STOP][:80];now=time.time()
+        query=safe_text(query,2000);now=time.time()
+        if mode=='surface' and STOP_RECALL.search(query):
+            return {'results':[],'abstained':True,'semantic':'disabled','reason':'explicit_stop_recall'}
+        cue=GENERIC_CUE.sub('',query).strip() if mode=='surface' else query
+        qt=[t for t in terms(cue,120) if t not in STOP][:80]
         if mode not in ('search','surface'): raise ValueError('mode must be search or surface')
         if not qt: return {'results':[],'abstained':True,'semantic':'disabled','reason':'no candidates'}
         filtered,args=self._memory_filter(persona,world,as_of,include_events=mode=='search')
         if mode=='surface':
-            filtered+=" AND m.kind NOT IN ('record','dream','identity') AND m.origin<>'archive'"
+            filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s JOIN dsh_message_events e ON e.source_id=s.id WHERE s.id=m.source_id AND s.role='user' AND e.source_kind IN ('user','channel-wechat') AND guicang_quote_exact(m.text,m.evidence,s.text))"
         elif self.session_id is not None:
             # Legacy daily transcript chunks have no session provenance.
             # Leave them accessible through explicit archive browsing, not scoped recall.
@@ -390,7 +520,7 @@ class Memory:
             selected.append(dict(id=mid,text=snippet,kind=r['kind'],persona=r['persona'],world=r['world'],trust=r['trust'],
                                  revision=r['revision'],source_id=r['source_id'],source=source,
                                  evidence=r['evidence'][:250],reasons=reasons[mid],score=round(score,6),
-                                 evidence_status='candidate_not_semantically_verified',
+                                 **self._verification(r),
                                  truncated=len(snippet)<len(r['text']),valid_from=r['valid_from'],valid_to=r['valid_to']))
             used+=len(snippet)+180
         ranking='approved current-cue overlap + bounded retention' if automatic else 'FTS5 BM25 + association RRF + bounded retention + diversity'
@@ -400,7 +530,7 @@ class Memory:
     def _automatic_candidates(self, filtered, args, query_terms):
         # Score only reviewed or user-supported rows. Whole-archive FTS creates a
         # large posting list for common Chinese terms before applying eligibility.
-        filtered+=" AND m.origin='native' AND m.status='active' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust IN ('user','archive')"
+        # The surface filter already restricts to full, host-backed user statements.
         matched=[]
         sql='SELECT m.id,m.tokens FROM memories m WHERE '+filtered
         for row in self.db.execute(sql,args):
@@ -425,18 +555,43 @@ class Memory:
         if not result['results']:
             return {'memory':None}
         item=result['results'][0]
-        memory={key:item[key] for key in ('id','kind','text','source_id','trust')}
+        memory={key:item[key] for key in ('id','kind','text','source_id','trust','confirmation_status','source_attribution','confirmed_by_host')}
         if item['kind'] in ('episode','commitment'):
             row=self.db.execute("""SELECT m.* FROM appraisals a JOIN memories m ON a.memory_id=m.id
                 WHERE a.episode_id=? AND a.perspective='self' AND m.user=? AND m.persona=? AND m.world=?
-                AND m.status='active' ORDER BY m.revision DESC LIMIT 1""",
-                (item['id'],self.user,self.persona,self.world)).fetchone()
-            if row and self.visible(row):
+                AND m.status IN ('active','superseded') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) ORDER BY m.revision DESC LIMIT 1""",
+                (item['id'],self.user,self.persona,self.world,time.time(),time.time())).fetchone()
+            if row and self.visible(row) and row['id'] not in self._recall_blocked():
                 memory['my_understanding']=row['text'][:160]
         return {'memory':memory}
     def facts(self,persona=None,world=None,as_of=None):
-        rows=[r for r in self._rows(persona,world,as_of) if r['fact_key'] and r['trust']=='user']
-        return {'facts':[self.get(r['id'],persona,world,limit=1000) for r in rows[:30]],'total':len(rows)}
+        p,w=self.scope(persona,world);at=stamp(as_of)
+        rows=[r for r in self._rows(p,w,at) if r['kind'] in FACT_KINDS and r['trust']=='user' and r['origin']=='native']
+        ordered=sorted(rows,key=lambda r:(r['created'],r['id']),reverse=True)
+        host_rows=[];reported_rows=[]
+        for r in ordered:
+            (host_rows if self._verification(r)['confirmed_by_host'] else reported_rows).append(r)
+        confirmed=[self.get(r['id'],p,w,limit=1000) for r in host_rows[:30]]
+        reported=[self.get(r['id'],p,w,limit=1000) for r in reported_rows[:30]]
+        pending=[]
+        exact=(confirmed+reported)[:30]
+        blocked=self._recall_blocked(p,w)
+        # An independent, bounded candidate view retains new pending rows and legacy
+        # contradictory native user claims without letting them hide the confirmed view.
+        for r in self.db.execute("""SELECT m.* FROM memories m JOIN sources s ON m.source_id=s.id
+          WHERE m.user=? AND m.persona IN (?,'shared') AND m.world=? AND m.origin='native'
+          AND m.kind IN ('fact','preference','commitment') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)
+          AND (m.status='pending_confirmation' OR (m.status IN ('active','superseded') AND m.trust='user'
+          AND (s.role<>'user' OR NOT guicang_quote_exact(m.text,m.evidence,s.text))))
+          ORDER BY m.created DESC,m.id""",(self.user,p,w,at,at)):
+            if len(pending)>=30:break
+            if self.visible(r,p,w) and r['id'] not in blocked:
+                pending.append(self.get(r['id'],p,w,limit=1000))
+        # facts is a compatibility field of exact attributed statements, not authentication.
+        # confirmed is the host-backed exact subgroup; candidates includes client exacts
+        # and pending/legacy mismatches. Unkeyed facts are visible but have no revision key.
+        return {'facts':exact,'total':len(rows),'confirmed':confirmed,'candidates':pending+reported,'confirmed_total':len(host_rows),'reported_exact_total':len(reported_rows),
+                'guidance':'facts 仅兼容逐字来源陈述，不等于确认；confirmed 仅可信宿主记录的整条用户原话，仍不保证陈述真实。candidates 为客户端报称或待确认，不得当成事实；无 fact_key 的条目不自动修订。'}
     def appraise(self,episode_id,meaning,perspective='self',emotion=None,concerns=None,changed_by=None,
                  expected_revision=None,persona=None,world=None):
         """A role's authored interpretation. It never changes the episode or diagnoses the user."""
@@ -453,7 +608,8 @@ class Memory:
         if expected_revision and not changed: raise ValueError('reinterpretation needs evidence in changed_by (rereading an old episode is allowed)')
         src=self.db.execute('SELECT * FROM sources WHERE id=?',(episode['source_id'],)).fetchone()
         if perspective=='user_reported':
-            if src['role']!='user' or meaning not in src['text']: raise ValueError('user_reported feeling must quote the user exactly')
+            if src['role']!='user' or meaning != src['text'].strip():
+                raise ValueError('user_reported feeling requires the complete user source verbatim; fragments may reverse meaning')
         # Do not promote this interpretation into a shared factual profile.
         evidence=next((quote for quote in (episode['text'],episode['evidence']) if quote and quote in src['text']),
                       src['text'][:1000])
@@ -486,12 +642,25 @@ class Memory:
                 (mid,self.user,p,w,topic,rev+1,status,summary,json.dumps(ids),time.time()))
             self.log('thread',mid,{'topic':topic,'revision':rev+1,'episodes':ids,'reason':reason})
         return {'id':mid,'revision':rev+1,'status':status,'subjective':True}
-    def thread_read(self,topic,persona=None,world=None):
+    def thread_read(self,topic,persona=None,world=None,include_suppressed=False):
         p,w=self.scope(persona,world)
         rows=[dict(r) for r in self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? AND topic=? ORDER BY revision',
                                               (self.user,p,w,topic))]
-        for r in rows:r['episode_ids']=json.loads(r['episode_ids'])
-        return {'history':rows,'current':rows[-1] if rows else None,'subjective':True}
+        blocked=self._recall_blocked(p,w)
+        for r in rows:
+            r['episode_ids']=json.loads(r['episode_ids'])
+            r['recall_suppressed']=bool(blocked.intersection(r['episode_ids']))
+            r['source_scope_visible']=self._thread_scope_visible(r['episode_ids'],p,w)
+        current=rows[-1] if rows else None
+        if current and not current['source_scope_visible']:
+            # Do not expose the summary or fall back to stale history across a scope boundary.
+            return {'history':[],'current':None,'subjective':True,'source_scope_hidden':True}
+        rows=[r for r in rows if r['source_scope_visible']]
+        if not include_suppressed:
+            if current and current['recall_suppressed']:
+                return {'history':[],'current':None,'subjective':True,'recall_suppressed':True,'latest_revision':current['revision']}
+            rows=[r for r in rows if not r['recall_suppressed']]
+        return {'history':rows,'current':current,'subjective':True}
 
     def chat_understanding_read(self, persona=None, world=None):
         p, w = self.scope(persona, world)
@@ -504,6 +673,10 @@ class Memory:
             return {'current': None}
         current = dict(row)
         current['episode_ids'] = json.loads(current['episode_ids'])
+        if (not self._thread_scope_visible(current['episode_ids'],p,w)
+                or self._recall_blocked(p,w).intersection(current['episode_ids'])):
+            # Retain optimistic revision number; never resurrect an earlier summary.
+            return {'current':{'revision':current['revision'],'status':'resting','summary':'','episode_ids':[],'recall_suppressed':True}}
         return {'current': current}
 
     def chat_understanding_write(self, quote, source_uri, understanding, expected_revision, persona=None, world=None):
@@ -539,14 +712,18 @@ class Memory:
     def experience_context(self,query,persona=None,world=None,budget=3000):
         """Prepared data bundle: recall cue -> episode -> meaning/history. No scripted reply."""
         p,w=self.scope(persona,world)
+        if STOP_RECALL.search(query):
+            return {'episodes_and_memories':[],'interpretations':[],'relationship_threads':[],
+                    'abstained':True,'data_only':True,'semantic':'disabled','reason':'explicit_stop_recall'}
         recall=self.search(query,k=4,persona=p,world=w,budget=max(200,int(budget)*2//3))
         ids={r['id'] for r in recall['results']};interpretations=[];threads=[]
+        blocked=self._recall_blocked(p,w)
         remaining=max(0,min(20000,int(budget)))-sum(len(r['text']) for r in recall['results'])
         # Attach the latest authored interpretation even when it shares no words with the cue.
         for mid in list(ids):
             for row in self.db.execute("SELECT a.*,m.revision,m.text,m.id,m.status FROM appraisals a JOIN memories m ON a.memory_id=m.id WHERE a.episode_id=? AND m.status='active' ORDER BY m.revision DESC",(mid,)):
                 if remaining<200:break
-                if not self.visible(self.db.execute('SELECT * FROM memories WHERE id=?',(row['id'],)).fetchone(),p,w):continue
+                if row['id'] in blocked or not self.visible(self.db.execute('SELECT * FROM memories WHERE id=?',(row['id'],)).fetchone(),p,w):continue
                 excerpt=row['text'][:min(700,remaining)]
                 interpretations.append({'id':row['id'],'episode_id':mid,'perspective':row['perspective'],'meaning':excerpt,'revision':row['revision'],'subjective':True})
                 remaining-=len(excerpt)
@@ -554,7 +731,9 @@ class Memory:
         for row in self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? ORDER BY revision DESC',(self.user,p,w)):
             if row['topic'] in seen_topics:continue
             seen_topics.add(row['topic'])
-            if not ids&set(json.loads(row['episode_ids'])) or remaining<100:continue
+            thread_ids=set(json.loads(row['episode_ids']))
+            if (not self._thread_scope_visible(thread_ids,p,w) or blocked.intersection(thread_ids)
+                    or not ids&thread_ids or remaining<100):continue
             summary=row['summary'][:min(500,remaining)]
             threads.append({'topic':row['topic'],'status':row['status'],'summary':summary,'revision':row['revision'],'subjective':True})
             remaining-=len(summary)
@@ -564,6 +743,8 @@ class Memory:
     def inspiration(self,query='',session='',turn='',persona=None,world=None,budget=1800):
         """Offer optional association seeds. The host model creates the new thought, not this database."""
         p,w=self.scope(persona,world);budget=max(200,min(4000,int(budget)))
+        if STOP_RECALL.search(query):
+            return {'mode':'free_imagination','optional_seeds':[],'new_thought_required':True,'data_only':True,'memory_write':False,'reason':'explicit_stop_recall'}
         eligible={r['id']:r for r in self._rows(p,w,include_events=False) if r['origin']=='native' and r['kind'] in ('episode','reflection','preference')}
         near=[]
         if query.strip(): near=self.search(query,k=2,persona=p,world=w,budget=budget//2)['results']
@@ -597,18 +778,24 @@ class Memory:
             cursor=self.db.execute('INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?)',(id,session,turn,signal,now))
             changed=cursor.rowcount>0
             # Attribution is explicit client feedback, not proof obtained from lexical reply overlap.
-            n=self.db.execute("SELECT COUNT(*) FROM usage WHERE id=? AND signal IN ('used','confirmed') AND at>?",(id,now-86400)).fetchone()[0]
-            if changed and signal in ('used','confirmed') and n<=3:
+            n=self.db.execute("SELECT COUNT(*) FROM usage WHERE id=? AND signal='used' AND at>?",(id,now-86400)).fetchone()[0]
+            if changed and signal=='used' and n<=3 and id not in self._recall_blocked(persona,world):
                 self.db.execute('UPDATE memories SET last_used=?,uses=uses+1 WHERE id=?',(now,id))
             self.log('feedback',id,{'signal':signal,'changed':changed,'client_reported':True})
-        return {'recorded':changed,'signal':signal}
-    def retire(self,id,reason,expected_revision,persona=None,world=None):
+        return {'recorded':changed,'signal':signal,'client_reported':True,'user_confirmation_changed':False}
+    def retire(self,id,reason,expected_revision,persona=None,world=None,related=True):
         self.get(id,persona,world);reason=safe_text(reason,1000)
-        with self.db:
-            cur=self.db.execute("UPDATE memories SET status='retired' WHERE id=? AND revision=? AND status IN ('active','session_scoped')",(id,expected_revision))
-            if not cur.rowcount: raise ValueError('revision conflict or already retired')
-            self.log('retire',id,{'reason':reason})
-        return {'id':id,'status':'retired','note':'suppressed, not erased; archive original retained'}
+        if type(related) is not bool: raise ValueError('related must be boolean')
+        with self._write():
+            cur=self.db.execute("UPDATE memories SET status='retired' WHERE id=? AND revision=? AND status IN ('active','session_scoped','superseded','pending_confirmation','retired')",(id,expected_revision))
+            if not cur.rowcount: raise ValueError('revision conflict or memory not eligible for retirement')
+            prior=self.db.execute('SELECT related FROM recall_suppressions WHERE memory_id=?',(id,)).fetchone()
+            # No implicit narrowing of an existing suppression on a repeat call.
+            effective=bool(related or (prior and prior['related']))
+            self.db.execute('INSERT INTO recall_suppressions(memory_id,related,created) VALUES(?,?,?) ON CONFLICT(memory_id) DO UPDATE SET related=excluded.related',
+                            (id,int(effective),time.time()))
+            self.log('retire',id,{'reason':reason,'related':effective})
+        return {'id':id,'status':'retired','revision':expected_revision,'related':effective,'note':'suppressed, not erased; archive original retained; explicit historical read still available'}
     def import_archive(self,persona='assistant',world='real'):
         if not self.root or not self.root.is_dir(): raise ValueError('configured archive root missing')
         p,w=self.scope(persona,world)
@@ -651,7 +838,7 @@ class Memory:
                         if not piece.strip(): continue
                         key=f'{rel}#L{a+1}-L{b}:c{pos}';mid='ga_'+digest(self.user+p+w+key+sha)[:40]
                         if self.db.execute('SELECT 1 FROM memories WHERE id=?',(mid,)).fetchone():
-                            self.db.execute("UPDATE memories SET status='active' WHERE id=?",(mid,));continue
+                            self.db.execute("UPDATE memories SET status='active' WHERE id=? AND NOT EXISTS(SELECT 1 FROM recall_suppressions r WHERE r.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM audit a WHERE a.id=memories.id AND a.action='retire')",(mid,));continue
                         mdate=re.search(r'20\d{2}-\d{2}-\d{2}',rel)
                         when=stamp(mdate[0]) if mdate else file.stat().st_mtime
                         ids=re.findall(r'\b[RSZJWH]-\d{6}-\d{2,}\b',piece)

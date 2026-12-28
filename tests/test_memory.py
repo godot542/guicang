@@ -33,12 +33,21 @@ class MemoryContracts(unittest.TestCase):
         self.assertEqual(self.call('guicang_facts_current',{})['facts'],[])
         self.call('guicang_memory_get',{'id':r2['id']},persona='beta',ok=False)
     def test_surface_cue_and_abstention_and_persona(self):
-        e=self.remember('海边晚霞很漂亮，我们骑马看天空')
+        import hashlib
+        h=lambda t: hashlib.sha256(t.encode()).hexdigest()
+        text='海边晚霞很漂亮，我们骑马看天空'
+        def observed(session,message):
+            self.req('ingest',{'events':[{'session_id':session,'message_id':message,'role':'user','source_kind':'user','occurred_at':'2020-01-01T00:00:00Z','text':text,'seq':1}]})
+            sid=h('\0'.join(('host-event','local-user','alpha','real',h(session+'\0'+message))))
+            return self.call('guicang_remember',{'text':text,'source_id':sid,'evidence':text,'trust':'user','kind':'episode'},session=session)
+        e=observed('s1','m1')
         self.assertIsNotNone(self.req('surface-context',{'query':'海边晚霞'},session='s1')['memory'])
         self.assertIsNone(self.req('surface-context',{'query':'编译器报错'},session='s1')['memory'])
         self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},persona='beta',session='s1')['memory'])
         self.call('guicang_feedback',{'id':e['id'],'session':'s1','turn':'1','signal':'injected'},session='s1')
         self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},session='s1')['memory'])
+        self.assertIsNone(self.req('surface-context',{'query':'海边晚霞'},session='s2')['memory'])
+        observed('s2','m2')
         self.assertIsNotNone(self.req('surface-context',{'query':'海边晚霞'},session='s2')['memory'])
     def test_raw_archive_never_surfaces_across_session(self):
         self.req('ingest',{'events':[{'session_id':'s1','message_id':'m1','role':'user','source_kind':'user','occurred_at':'2026-12-27T00:00:00Z','text':'星空旅行测试','seq':1}]})

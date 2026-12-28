@@ -1,6 +1,6 @@
 {
   "name": "dsh-guicang",
-  "version": "0.2.0-alpha.1",
+  "version": "0.2.0-alpha.2",
   "private": false,
   "description": "Guicang — evidence-linked, evolving memory and contextual surfacing for personal agents",
   "type": "module",
@@ -28,7 +28,7 @@
   },
   "license": "MIT",
   "scripts": {
-    "test": "node --test tests/plugin.test.mjs"
+    "test": "node --test tests/*.mjs"
   },
   "keywords": [
     "dsh",
