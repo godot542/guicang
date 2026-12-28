@@ -1,0 +1,41 @@
+{
+  "name": "dsh-guicang",
+  "version": "0.2.0-alpha.1",
+  "private": false,
+  "description": "Guicang — evidence-linked, evolving memory and contextual surfacing for personal agents",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "lib",
+    "python",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/plugin.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "memory",
+    "agent",
+    "persona",
+    "retrieval",
+    "guicang"
+  ]
+}

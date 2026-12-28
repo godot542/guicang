@@ -1,0 +1,8 @@
+# Explicitly set archiveRoot in an independent profile before activation.
+- insert:
+    - id: guicang
+      name: dsh-guicang
+      config:
+        eventProbe: false
+        appendToL4: false
+        memorySurface: false

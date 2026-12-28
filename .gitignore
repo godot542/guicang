@@ -1,0 +1,20 @@
+# no actual archive, credentials or memory data
+local-data/
+data/
+归藏/
+*.sqlite
+*.sqlite3
+*.sqlite*
+*.db
+*.db-*
+*.jsonl
+.env
+.env.*
+*.pem
+*.key
+credentials*
+secrets*
+__pycache__/
+node_modules/
+*.tgz
+.DS_Store
