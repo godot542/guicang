@@ -4,7 +4,7 @@ import hashlib, json, math, pathlib, re, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-VERSION = '0.2.0-alpha.2'
+VERSION = '0.2.0-alpha.3'
 KINDS = {'fact','episode','reflection','commitment','preference','dream','record','identity'}
 TRUST = {'inferred':0, 'assistant':1, 'archive':2, 'user':3}
 STOP = {'应该','可以','这个','那个','就是','什么','怎么','因为','所以','但是','而且','如果','还是','已经','一个','我们','你们','他们','现在','时候','这样','那样','这些','那些','一下','不是','没有','然后','其实','可能','需要','问题','情况','东西','一起','并且','多少','几个','好了'}
@@ -66,11 +66,31 @@ def safe_text(value, limit=20000):
 
 class Memory:
     def __init__(self, data_dir, archive_root=None, actor='codex', persona='assistant', user='local-user', world='real',
-                 session_id=None):
+                 session_id=None, owner_policy=None, owner_private=False):
         self.dir=pathlib.Path(data_dir).resolve();self.dir.mkdir(parents=True,exist_ok=True)
         self.root=pathlib.Path(archive_root).resolve() if archive_root else None
         self.actor=actor;self.persona=persona;self.user=user;self.world=world
         self.session_id=self._event_id(session_id) if session_id else None
+        self.owner_policy=owner_policy
+        self.owner_sessions=()
+        self.owner_private_allowed=False
+        self.owner_legacy=False
+        self.owner_legacy_before=0
+        if owner_policy is not None:
+            if not isinstance(owner_policy,dict) or not {'enabled','user','persona','world','sessions','legacy_exact'}<=set(owner_policy) or set(owner_policy)-{'enabled','user','persona','world','sessions','legacy_exact','legacy_before'}:
+                raise ValueError('invalid owner policy')
+            sessions=owner_policy['sessions']
+            if type(owner_policy['enabled']) is not bool or type(owner_policy['legacy_exact']) is not bool or not isinstance(sessions,list) or len(sessions)>128:
+                raise ValueError('invalid owner policy')
+            sessions=tuple(dict.fromkeys(self._event_id(x) for x in sessions))
+            cutoff=owner_policy.get('legacy_before',0)
+            if type(cutoff) not in (int,float) or not math.isfinite(cutoff) or cutoff<0 or cutoff>time.time()+1 or (owner_policy['legacy_exact'] and cutoff<=0):
+                raise ValueError('legacy_exact requires a fixed legacy_before Unix timestamp (not future)')
+            self.owner_legacy_before=cutoff
+            self.owner_private_allowed=bool(owner_private is True and actor=='dsh' and (user,persona,world)==(owner_policy['user'],owner_policy['persona'],owner_policy['world']) and world=='real' and persona!='shared' and self.session_id in sessions)
+            if owner_policy['enabled'] and self.owner_private_allowed:
+                self.owner_sessions=sessions
+                self.owner_legacy=owner_policy['legacy_exact']
         self.db=sqlite3.connect(self.dir/'memory.sqlite3',timeout=30)
         self.db.row_factory=sqlite3.Row
         self.db.create_function('guicang_quote_exact',3,quote_exact,deterministic=True)
@@ -121,12 +141,27 @@ class Memory:
     def scope(self, persona=None, world=None):
         p=persona or self.persona;w=world or self.world
         if not re.fullmatch(r'[\w.-]{1,100}',p) or not re.fullmatch(r'[\w.-]{1,100}',w): raise ValueError('invalid scope')
+        if self.owner_policy is not None and (p!=self.persona or w!=self.world):
+            raise ValueError('owner policy scope cannot be changed by a tool')
         return p,w
+    def _longterm_allowed(self,row):
+        if not self.owner_sessions or not row or row['user']!=self.user or row['persona']!=self.persona or row['world']!=self.world or row['origin']!='native' or row['status'] not in ('active','superseded') or row['kind'] not in ('fact','preference','episode','commitment'):
+            return False
+        event=self._source_event(row['source_id'])
+        state=self._verification(row)
+        source=self.db.execute('SELECT created FROM sources WHERE id=?',(row['source_id'],)).fetchone()
+        return bool(event and event['session_id'] in self.owner_sessions and state['confirmed_by_host'] or not event and self.owner_legacy and source and source['created']<=self.owner_legacy_before and row['created']<=self.owner_legacy_before and state['confirmation_status']=='client_reported_exact')
+    def _longterm_sql(self):
+        if not self.owner_sessions:return '0'
+        # policy session IDs are bound individually as SQL parameters below
+        return "m.persona=? AND m.origin='native' AND m.kind IN ('fact','preference','episode','commitment') AND m.status IN ('active','superseded') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text) AND (EXISTS(SELECT 1 FROM dsh_message_events e WHERE e.source_id=s.id AND e.session_id IN ("+','.join('?' for _ in self.owner_sessions)+") AND e.source_kind IN ('user','channel-wechat')) OR (? AND m.created<=? AND s.created<=? AND NOT EXISTS(SELECT 1 FROM dsh_message_events e WHERE e.source_id=s.id))))"
     def visible(self,row,persona=None,world=None):
         p,w=self.scope(persona,world)
         if not row or row['user'] != self.user or row['world'] != w or row['persona'] not in (p, 'shared'):
             return False
         event=self._source_event(row['source_id'] if 'source_id' in row.keys() else row['id'])
+        if self.owner_policy is not None:
+            return bool(self.owner_private_allowed and event and row['persona']==p and self.session_id==event['session_id'])
         return event is None or self.session_id == event['session_id']
     def _verification(self,row,source=None):
         if source is None:
@@ -185,6 +220,11 @@ class Memory:
         """Client-reported evidence; attribution is preserved, not cryptographic authentication."""
         p,w=self.scope(persona,world);text=safe_text(text,1000000)
         if speaker not in ('user','assistant','tool'): raise ValueError('invalid speaker')
+        if self.owner_policy is not None:
+            if not self.owner_private_allowed or not self.session_id or speaker!='user':raise ValueError('scoped record requires a same-session host user message')
+            src=self.db.execute("SELECT s.id FROM sources s JOIN dsh_message_events e ON e.source_id=s.id WHERE s.user=? AND s.persona=? AND s.world=? AND s.role='user' AND e.session_id=? AND e.source_kind IN ('user','channel-wechat') AND trim(s.text)=? ORDER BY e.seq DESC LIMIT 1",(self.user,p,w,self.session_id,text)).fetchone()
+            if not src:raise ValueError('no exact same-session host source; use indexed original message')
+            return {'source_id':src['id'],'source_attribution':'host_event','source_is_fact_confirmation':False,'noop':True}
         uri=safe_text(source_uri,2000)
         if uri.startswith('dsh-event://'): raise ValueError('DSH event source is reserved for the host')
         with self._write():
@@ -356,7 +396,12 @@ class Memory:
         return {'id':mid,'revision':rev,'replaces':head['id'] if head else None,'status':status,**state}
     def get(self,id,persona=None,world=None,offset=0,limit=6000):
         row=self.db.execute('SELECT * FROM memories WHERE id=?',(id,)).fetchone()
-        if not self.visible(row,persona,world): raise ValueError('memory not found in scope')
+        if not self.visible(row,persona,world):
+            if self._longterm_allowed(row) and row['id'] not in self._recall_blocked(persona,world):
+                p,w=self.scope(persona,world)
+                text=row['text'];offset=max(0,int(offset));limit=max(1,min(20000,int(limit)))
+                return {'id':row['id'],'kind':row['kind'],'text':text[offset:offset+limit],'persona':p,'world':w,'trust':row['trust'],'status':row['status'],'revision':row['revision'],'valid_from':row['valid_from'],'valid_to':row['valid_to'],'source_id':None,'evidence':None,'source':None,'owner_longterm':True,'recall_suppressed':False,'total_chars':len(text),'next_offset':offset+limit if offset+limit<len(text) else None,**self._verification(row)}
+            raise ValueError('memory not found in scope')
         out=dict(row);out.pop('tokens',None)
         out.update(self._verification(row))
         if out['confirmation_status']=='pending_confirmation':
@@ -418,6 +463,14 @@ class Memory:
         # host session; include_events controls raw session_scoped rows, not source permission.
         session=self.session_id
         args=(self.user,w,p,*statuses,at,at,session,session)
+        if self.owner_policy is not None:
+            session=self.session_id if self.owner_private_allowed else None
+            sql=f'''m.user=? AND m.world=? AND m.persona=?
+            AND m.status IN ({marks}) AND (m.origin='native' OR m.origin='dsh_event')
+            AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)
+            AND ((EXISTS(SELECT 1 FROM dsh_message_events e WHERE e.source_id=m.source_id AND e.session_id=?)) OR ({self._longterm_sql()}))'''
+            args=(self.user,w,p,*statuses,at,at,session)
+            if self.owner_sessions:args=(*args,self.persona,*self.owner_sessions,int(self.owner_legacy),self.owner_legacy_before,self.owner_legacy_before)
         # Unverified alpha.1 user claims with mismatched text remain accessible by ID
         # and in the candidate view, never ordinary/automatic recall.
         sql+=" AND (m.origin<>'native' OR m.trust<>'user' OR EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text)))"
@@ -443,7 +496,10 @@ class Memory:
         if not qt: return {'results':[],'abstained':True,'semantic':'disabled','reason':'no candidates'}
         filtered,args=self._memory_filter(persona,world,as_of,include_events=mode=='search')
         if mode=='surface':
-            filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s JOIN dsh_message_events e ON e.source_id=s.id WHERE s.id=m.source_id AND s.role='user' AND e.source_kind IN ('user','channel-wechat') AND guicang_quote_exact(m.text,m.evidence,s.text))"
+            if self.owner_sessions and self.owner_legacy:
+                filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s WHERE s.id=m.source_id AND s.role='user' AND guicang_quote_exact(m.text,m.evidence,s.text))"
+            else:
+                filtered+=" AND m.origin='native' AND m.kind IN ('episode','commitment','fact','preference') AND m.trust='user' AND EXISTS(SELECT 1 FROM sources s JOIN dsh_message_events e ON e.source_id=s.id WHERE s.id=m.source_id AND s.role='user' AND e.source_kind IN ('user','channel-wechat') AND guicang_quote_exact(m.text,m.evidence,s.text))"
         elif self.session_id is not None:
             # Legacy daily transcript chunks have no session provenance.
             # Leave them accessible through explicit archive browsing, not scoped recall.
@@ -516,10 +572,12 @@ class Memory:
             source=self.db.execute('SELECT uri,hash,role FROM sources WHERE id=?',(r['source_id'],)).fetchone()
             source=dict(source)
             event=self._source_event(r['source_id'])
-            if event: source['event']=event
+            cross=self.owner_policy is not None and not self.visible(r,persona,world)
+            if event and not cross: source['event']=event
+            if cross:source=None
             selected.append(dict(id=mid,text=snippet,kind=r['kind'],persona=r['persona'],world=r['world'],trust=r['trust'],
-                                 revision=r['revision'],source_id=r['source_id'],source=source,
-                                 evidence=r['evidence'][:250],reasons=reasons[mid],score=round(score,6),
+                                 revision=r['revision'],source_id=None if cross else r['source_id'],source=source,owner_longterm=cross,
+                                 evidence=None if cross else r['evidence'][:250],reasons=reasons[mid],score=round(score,6),
                                  **self._verification(r),
                                  truncated=len(snippet)<len(r['text']),valid_from=r['valid_from'],valid_to=r['valid_to']))
             used+=len(snippet)+180
@@ -561,8 +619,15 @@ class Memory:
                 WHERE a.episode_id=? AND a.perspective='self' AND m.user=? AND m.persona=? AND m.world=?
                 AND m.status IN ('active','superseded') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) ORDER BY m.revision DESC LIMIT 1""",
                 (item['id'],self.user,self.persona,self.world,time.time(),time.time())).fetchone()
-            if row and self.visible(row) and row['id'] not in self._recall_blocked():
-                memory['my_understanding']=row['text'][:160]
+            if row and row['id'] not in self._recall_blocked():
+                local=self.visible(row)
+                cross=False
+                if self.owner_sessions and item.get('owner_longterm'):
+                    original=self.db.execute('SELECT * FROM memories WHERE id=?',(item['id'],)).fetchone()
+                    e=self._source_event(row['source_id'])
+                    # Only one-source, self-authored interpretation; never a user factual claim.
+                    cross=bool(original and row['source_id']==original['source_id'] and e and e['session_id'] in self.owner_sessions and row['trust']=='assistant' and set(json.loads(row['links'] or '[]'))<={item['id']})
+                if local or cross:memory['my_understanding']=row['text'][:160]
         return {'memory':memory}
     def facts(self,persona=None,world=None,as_of=None):
         p,w=self.scope(persona,world);at=stamp(as_of)
@@ -598,6 +663,7 @@ class Memory:
         p,w=self.scope(persona,world)
         if p=='shared': raise ValueError('subjective meaning belongs to one persona')
         episode=self.get(episode_id,p,w,limit=20000)
+        if self.owner_policy is not None and episode.get('owner_longterm'):raise ValueError('appraisal requires original source scope')
         if episode['kind'] not in ('episode','commitment','record'): raise ValueError('appraise an episode, not a generated reflection')
         if perspective not in ('self','hypothesis','user_reported'): raise ValueError('invalid perspective')
         meaning=safe_text(meaning,4000)
@@ -628,6 +694,7 @@ class Memory:
         if not ids: raise ValueError('relationship thread needs evidence episodes')
         for mid in ids:
             r=self.get(mid,p,w)
+            if self.owner_policy is not None and r.get('owner_longterm'):raise ValueError('thread evidence requires original source scope')
             if r['kind'] not in ('episode','commitment','record'): raise ValueError('thread evidence must be episodes')
         with self._write():
             old=self.db.execute('SELECT * FROM threads WHERE user=? AND persona=? AND world=? AND topic=? ORDER BY revision DESC LIMIT 1',
@@ -757,7 +824,8 @@ class Memory:
             if r['id'] in seen or used>=budget:return
             if session and self.db.execute("SELECT 1 FROM usage WHERE id=? AND session=? AND at>? AND signal='injected'",(r['id'],session,time.time()-1200)).fetchone():return
             text=r['text'][:min(650,budget-used)];used+=len(text);seen.add(r['id'])
-            seeds.append({'id':r['id'],'text':text,'relation':relation,'kind':r['kind'],'source_id':r['source_id']})
+            seeds.append({'id':r['id'],'text':text,'relation':relation,'kind':r['kind'],'source_id':None if self.owner_policy is not None and not self.visible(r,p,w) else r['source_id'],
+                          **self._verification(r)})
         for r in near:
             if r['id'] in eligible:add(eligible[r['id']],'current_cue')
         for r in list(seeds):

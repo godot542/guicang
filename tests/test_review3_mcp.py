@@ -8,7 +8,7 @@ class StdioMcp:
         self.p=subprocess.Popen(argv+["mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf8",bufsize=1)
         self.i=0
         result=self.rpc("initialize",{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"review3","version":"1"}})
-        assert result["serverInfo"]["version"]=="0.2.0-alpha.2"
+        assert result["serverInfo"]["version"]=="0.2.0-alpha.3"
         assert len(self.rpc("tools/list",{})["tools"])==15
     def rpc(self,method,params):
         self.i+=1; self.p.stdin.write(json.dumps({"jsonrpc":"2.0","id":self.i,"method":method,"params":params})+"\n");self.p.stdin.flush()

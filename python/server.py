@@ -114,6 +114,8 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--data-dir',required=True);parser.add_argument('--archive-root')
     parser.add_argument('--actor',default='codex');parser.add_argument('--persona',default='assistant');parser.add_argument('--user',default='local-user');parser.add_argument('--world',default='real')
     parser.add_argument('--session-id',help='Trusted host scope for reading indexed DSH events.')
+    parser.add_argument('--owner-policy',help='Trusted local administrator policy file (not a model tool parameter).')
+    parser.add_argument('--owner-private',action='store_true',help='Trusted host classified personal session.')
     parser.add_argument('command',choices=['mcp','call','import','info','tools','ingest','chat-current','chat-feedback','surface-context','audit-confirmation']);args=parser.parse_args()
     if args.command=='tools':
         print(json.dumps([{'name':n,'description':d,'parameters':s} for n,d,s,_ in TOOLS],ensure_ascii=False))
@@ -122,19 +124,27 @@ def main():
     try:
         if args.command=='audit-confirmation':
             print(json.dumps(audit_confirmation(args.data_dir,args.user,args.persona,args.world),ensure_ascii=False,allow_nan=False));return
-        m=Memory(args.data_dir,args.archive_root,args.actor,args.persona,args.user,args.world,session_id=args.session_id)
-        if args.command=='mcp': serve(m);return
+        policy=json.loads(pathlib.Path(args.owner_policy).read_text(encoding='utf-8-sig')) if args.owner_policy else None
+        if args.owner_policy and not isinstance(policy,dict):raise ValueError('invalid owner policy')
+        m=Memory(args.data_dir,args.archive_root,args.actor,args.persona,args.user,args.world,session_id=args.session_id,owner_policy=policy,owner_private=args.owner_private)
+        if args.command=='mcp':
+            if policy is not None:raise ValueError('owner policy currently supported only via trusted DSH CLI bridge')
+            serve(m);return
         if args.command=='call':
-            req=json.load(sys.stdin);result=call(m,req['name'],req.get('arguments',{}))
+            req=json.load(sys.stdin)
+            if policy is not None and req['name'] not in ('guicang_info','guicang_search','guicang_facts_current','guicang_memory_get','guicang_source_read','guicang_feedback','guicang_retire','guicang_remember','guicang_appraise','guicang_experience','guicang_context_pack','guicang_thread_read','guicang_thread_update','guicang_record','guicang_inspiration'):
+                raise ValueError('tool not enabled in scoped recall candidate')
+            result=call(m,req['name'],req.get('arguments',{}))
         elif args.command=='ingest':
             req=json.load(sys.stdin);result=m.ingest_dsh(req.get('events'))
         elif args.command=='import': result=m.import_archive(persona=args.persona,world=args.world)
-        elif args.command=='chat-current': result=m.chat_understanding_read()
+        elif args.command=='chat-current': result={'current':None,'history':[]} if policy is not None else m.chat_understanding_read()
         elif args.command=='surface-context':
             body=json.load(sys.stdin)
             validate(obj({'query':S,'turn':S},['query']),body)
             result=m.surface_context(**body)
         elif args.command=='chat-feedback':
+            if policy is not None:raise ValueError('chat feedback not enabled in scoped recall candidate')
             body=json.load(sys.stdin)
             validate(obj({'quote':S,'source_uri':S,'understanding':S,'expected_revision':I},
                          ['quote','source_uri','understanding','expected_revision']),body)
